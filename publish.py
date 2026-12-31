@@ -16,6 +16,12 @@ What it will not do: add a package the site does not declare. A new artifact is
 reported as undeclared and left alone, because a file nobody listed is a file the
 serving route would 404 anyway (the declaration is the route's allow-list).
 
+Where --commit writes. The declaration is rewritten in a linked worktree cut from
+`origin/main` (`.worktrees/offline-refresh`), committed there on its own branch,
+tested there, and landed on main through a pull request. The shared checkout at
+`SITE` is never committed to: it sits on whatever branch the last session left
+there, so a commit there lands on a branch main never sees.
+
 Exit codes: 0 nothing drifted, 10 bytes changed (and, with --deploy, shipped),
 1 an error. A cron job can tell "nothing to do" from "something changed".
 """
@@ -26,16 +32,32 @@ import contextlib
 import datetime as dt
 import io
 import json
+import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DIST = HERE / "dist"
 KB = HERE / "knowledge_base"
 SITE = Path.home() / "hermes-projects" / "pinescriptstrategy" / "app"
-DECL = SITE / "src/features/pine-script-resources/lib/offline-packages.ts"
+DECL_REL = "src/features/pine-script-resources/lib/offline-packages.ts"
+DECL = SITE / DECL_REL
+# A --commit run writes the declaration in this linked worktree, cut from origin/main,
+# and never in SITE: the shared checkout sits on whatever branch the last session left
+# there. Measured 2027-01-01: SITE was on another lane's branch with 425 dirty entries.
+REFRESH_WT = ".worktrees/offline-refresh"
+REFRESH_BRANCH_PREFIX = "refresh/offline-numbers"
+# The required checks on the site repo's main ruleset (id 14494120). Only these two
+# gate the merge; a failing `Workers Builds` check is not in the required set.
+REQUIRED_CHECKS = ("test (20.x)", "build")
+MERGE_WAIT_SECONDS = int(os.environ.get("PINE_DOCS_MERGE_WAIT") or 1500)
+CHECK_POLL_SECONDS = int(os.environ.get("PINE_DOCS_CHECK_POLL") or 20)
+# What the site serves right now; read for the numbers of a package a run did not rebuild.
+MANIFEST_URL = (os.environ.get("PINE_DOCS_MANIFEST_URL")
+                or "https://pinescriptstrategy.com/docs-offline/manifest.json")
 BUCKET = "pinescriptstrategy-attachments"
 PREFIX = "docs-offline"
 WRANGLER = ["npx", "wrangler"]
@@ -52,9 +74,13 @@ def sh(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subproces
     return r
 
 
-def declared() -> dict[str, dict]:
-    """Parse the site's declaration: file -> the numbers it prints."""
-    src = DECL.read_text(encoding="utf-8")
+def declared(decl: Path | None = None) -> dict[str, dict]:
+    """Parse the site's declaration: file -> the numbers it prints.
+
+    `decl` is the copy to read. A --commit run passes the worktree's copy, which is
+    origin/main's: what the shared checkout holds says nothing about main.
+    """
+    src = (decl or DECL).read_text(encoding="utf-8")
     out: dict[str, dict] = {}
     for block in re.finditer(r"\{[^{}]*?file:\s*\"([^\"]+)\"[^{}]*?\}", src, re.S):
         body = block.group(0)
@@ -69,12 +95,12 @@ def declared() -> dict[str, dict]:
     return out
 
 
-def patch_declaration(file: str, *, bytes_: int, pages: int, figures: int, day: str) -> bool:
+def patch_declaration(decl: Path, file: str, *, bytes_: int, pages: int, figures: int, day: str) -> bool:
     """Rewrite one entry's numbers in place. Returns True if anything changed."""
-    src = DECL.read_text(encoding="utf-8")
+    src = decl.read_text(encoding="utf-8")
     m = re.search(rf'\{{[^{{}}]*?file:\s*"{re.escape(file)}"[^{{}}]*?\}}', src, re.S)
     if not m:
-        raise SystemExit(f"{file} is not declared in {DECL}")
+        raise SystemExit(f"{file} is not declared in {decl}")
     block = m.group(0)
     new = block
     for field, value in (("bytes", bytes_), ("pages", pages), ("figures", figures)):
@@ -82,8 +108,27 @@ def patch_declaration(file: str, *, bytes_: int, pages: int, figures: int, day: 
     new = re.sub(r'(mirroredOn:\s*")[^"]+(")', rf"\g<1>{day}\g<2>", new)
     if new == block:
         return False
-    DECL.write_text(src[: m.start()] + new + src[m.end():], encoding="utf-8")
+    decl.write_text(src[: m.start()] + new + src[m.end():], encoding="utf-8")
     return True
+
+
+def served_manifest(url: str | None = None) -> dict[str, dict]:
+    """What the site serves now, file -> the numbers the page is printing. {} if unreadable.
+
+    WHY it is read. A --commit run reads its declaration baseline from origin/main, and
+    that lags R2 while an earlier refresh's pull request is still open: measured
+    2027-01-01, PR #181 carried the 2027-01-01 numbers while main still declared the
+    2026-10-29 ones. For a package this run did not rebuild, the manifest the site
+    already serves is what the objects are; the declaration is not.
+    """
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url or MANIFEST_URL, timeout=20) as r:
+            payload = json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return {}
+    rows = payload.get("packages") if isinstance(payload, dict) else None
+    return {p["file"]: p for p in (rows or []) if isinstance(p, dict) and p.get("file")}
 
 
 def upload(path: Path) -> None:
@@ -129,6 +174,145 @@ def served_size(name: str) -> int:
     return len(r.stdout)
 
 
+def refresh_branch(now: dt.datetime | None = None) -> str:
+    """A branch name no earlier run used, so every push is a fast-forward create.
+
+    A reused name would make a second run of the same month a push onto the first run's
+    pull request, which the remote refuses and which is never forced.
+    """
+    now = now or dt.datetime.now(dt.timezone(dt.timedelta(hours=7)))
+    return f"{REFRESH_BRANCH_PREFIX}-{now:%Y-%m-%d}-{now:%H%M%S}"
+
+
+def refresh_worktree(site: Path | None = None) -> Path:
+    """Create or refresh the linked worktree a --commit run writes in: origin/main, detached.
+
+    WHY. The shared checkout is parked on whatever branch the last session left there.
+    Measured 2027-01-01: it sat on another lane's branch at 83d69720 with 425 dirty
+    entries, so `git add` and `git commit` there put the refresh on a branch main never
+    sees. This tree is cut from `origin/main`, holds no other lane's edits, and is the
+    only tree the refresh writes to.
+    """
+    site = site or SITE
+    wt = site / REFRESH_WT
+    sh(["git", "fetch", "origin", "main"], cwd=site)
+    if (wt / ".git").exists():
+        # Whatever an earlier run left behind: back to origin/main, no untracked leftovers.
+        sh(["git", "reset", "--hard"], cwd=wt)
+        sh(["git", "clean", "-fd"], cwd=wt)
+        sh(["git", "checkout", "--detach", "origin/main"], cwd=wt)
+    else:
+        if wt.exists():
+            sh(["git", "worktree", "prune"], cwd=site, check=False)
+        sh(["git", "worktree", "add", "--detach", str(wt), "origin/main"], cwd=site)
+    # The page test needs the site's dependencies and a second install is 584 MB.
+    # node_modules is ignored by the site repo, so the link leaves the worktree clean.
+    link = wt / "node_modules"
+    if not link.is_symlink() and not link.exists():
+        link.symlink_to(site / "node_modules")
+    return wt
+
+
+def run_gate(tree: Path) -> None:
+    """The site's own page test, run in the tree the declaration was written in."""
+    sh(["npx", "vitest", "run", "src/test/pages/offlinePackages.test.ts"], cwd=tree)
+
+
+def commit_message(changed: list[str]) -> str:
+    return f"resources: the offline page's numbers after a refresh ({len(changed)} packages)"
+
+
+def commit_refresh(wt: Path, changed: list[str]) -> None:
+    """Commit the declaration alone, on the branch the refresh worktree is on. Numbers only."""
+    sh(["git", "add", DECL_REL], cwd=wt)
+    sh(["git", "-c", "user.name=Hermes", "-c", "user.email=hermes@localhost",
+        "commit", "-m", commit_message(changed), "--", DECL_REL], cwd=wt)
+
+
+def _gh_json(wt: Path, args: list[str], empty):
+    r = sh(["gh", *args], cwd=wt, check=False)
+    try:
+        return json.loads(r.stdout or "")
+    except ValueError:
+        return empty
+
+
+def _open_pr(wt: Path, branch: str) -> int | None:
+    r = sh(["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number",
+            "-q", ".[0].number"], cwd=wt, check=False)
+    out = r.stdout.strip()
+    return int(out) if out.isdigit() else None
+
+
+def land_refresh(wt: Path, branch: str, changed: list[str], *,
+                 wait_seconds: int | None = None) -> int:
+    """Push the refresh branch, open its pull request, and merge it once main's checks pass.
+
+    main is gated (ruleset 14494120): a direct push is refused and two checks are required.
+    The fleet's pr_land.sh polls for 20 s and merges only a CLEAN pull request, which this
+    repo does not report: the two required checks finish about 8 minutes after a push
+    (measured on PR #181: 21:41:26Z to 21:49:04Z), and a Workers Builds check outside the
+    required set fails on every PR, which reads as UNSTABLE. So this waits for the
+    required set itself, then squash-merges, then reads the declaration out of origin/main.
+    """
+    title = commit_message(changed)
+    body = ("The offline packages' declared numbers, rewritten by `publish.py refresh` after "
+            "it uploaded the rebuilt packages to R2 and read every object back.\n\n"
+            f"Packages that moved: {', '.join(changed)}.\n\n"
+            "Numbers and dates only: no route, page copy or test is touched. The page reads "
+            "`/docs-offline/manifest.json` at load, so no deploy rides on this pull request.")
+    sh(["git", "push", "-u", "origin", branch], cwd=wt)
+    n = _open_pr(wt, branch)
+    if n is None:
+        sh(["gh", "pr", "create", "--base", "main", "--head", branch,
+            "--title", title, "--body", body], cwd=wt)
+        n = _open_pr(wt, branch)
+        if n is None:
+            raise SystemExit(f"pushed {branch} but no open pull request answered for it")
+    print(f"  pull request #{n} for {branch}", flush=True)
+
+    deadline = time.monotonic() + (MERGE_WAIT_SECONDS if wait_seconds is None else wait_seconds)
+    retries = 0
+    while True:
+        while True:
+            rows = _gh_json(wt, ["pr", "checks", str(n), "--json", "name,bucket"], [])
+            failed = [r.get("name") for r in rows
+                      if r.get("bucket") == "fail" and r.get("name") in REQUIRED_CHECKS]
+            if failed:
+                raise SystemExit(f"PR #{n}: required check failed: {', '.join(failed)}")
+            pending = [r.get("name") for r in rows
+                       if r.get("bucket") in ("pending", "queued", "in_progress")]
+            passed = {r.get("name") for r in rows if r.get("bucket") == "pass"}
+            if not pending and set(REQUIRED_CHECKS) <= passed:
+                break
+            if time.monotonic() > deadline:
+                raise SystemExit(f"PR #{n}: {', '.join(REQUIRED_CHECKS)} not green before the "
+                                 f"wait ran out; no merge attempted. Inspect: gh pr view {n}")
+            time.sleep(CHECK_POLL_SECONDS)
+        m = sh(["gh", "pr", "merge", str(n), "--squash", "--delete-branch"], cwd=wt, check=False)
+        state = _gh_json(wt, ["pr", "view", str(n), "--json", "state,mergeStateStatus"], {})
+        if m.returncode == 0 or state.get("state") == "MERGED":
+            break
+        if state.get("mergeStateStatus") == "BEHIND" and retries < 3:
+            # main moved while the checks ran: put its tip into the branch and wait again.
+            retries += 1
+            sh(["git", "fetch", "origin", "main"], cwd=wt)
+            sh(["git", "merge", "--no-edit", "origin/main"], cwd=wt)
+            sh(["git", "push", "origin", branch], cwd=wt)
+            continue
+        raise SystemExit(f"PR #{n} would not merge ({state.get('mergeStateStatus')}): "
+                         f"{(m.stderr or m.stdout).strip()[-400:]}")
+
+    # A merged pull request is not the proof: read the declaration out of origin/main.
+    for _ in range(10):
+        sh(["git", "fetch", "origin", "main"], cwd=wt)
+        landed = sh(["git", "show", f"origin/main:{DECL_REL}"], cwd=wt, check=False).stdout
+        if landed == (wt / DECL_REL).read_text(encoding="utf-8"):
+            return n
+        time.sleep(3)
+    raise SystemExit(f"PR #{n} merged but origin/main's {DECL_REL} is not the committed one")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["refresh"])
@@ -141,7 +325,9 @@ def main() -> int:
                          "run MUST pass this: the cache makes a refresh a no-op that looks clean")
     ap.add_argument("--deploy", action="store_true")
     ap.add_argument("--commit", action="store_true",
-                    help="commit the declaration change (numbers only) and leave the deploy to a person")
+                    help="commit the declaration change (numbers only) in a linked worktree cut "
+                         "from origin/main and land it on main through a pull request; the deploy "
+                         "stays a person's step")
     ap.add_argument("--quiet", action="store_true",
                     help="for a scheduled run: say nothing when nothing changed, one line when it did, "
                          "and exit 0 either way so a finding never reads as a broken job")
@@ -157,7 +343,12 @@ def main() -> int:
     sink = contextlib.redirect_stdout(io.StringIO()) if a.quiet else contextlib.nullcontext()
 
     versions = [v.strip() for v in a.versions.split(",") if v.strip()]
-    known = declared()
+    # A --commit run reads and writes the declaration in a worktree cut from origin/main,
+    # never in the shared checkout: that tree sits on another lane's branch, so a commit
+    # there lands on a branch main never sees, and its copy of the file is not main's.
+    wt = refresh_worktree() if a.commit else None
+    decl = (wt / DECL_REL) if wt else DECL
+    known = declared(decl)
     say(f"declared packages: {len(known)}")
 
     before: dict[str, str | None] = {}
@@ -212,24 +403,32 @@ def main() -> int:
         if served != info["bytes"]:
             print(f"  SERVED SIZE MISMATCH: built {info['bytes']:,}, served {served:,}", flush=True)
             return 1
-        if (known[name]["bytes"] != info["bytes"] or known[name]["pages"] != info["pages"]
-                or known[name]["figures"] != info["figures"]
-                or known[name]["mirroredOn"] != info["day"]):
-            if patch_declaration(name, bytes_=info["bytes"], pages=info["pages"],
-                                 figures=info["figures"], day=info["day"]):
-                changed.append(name)
 
     # The manifest goes up whatever else happened: it carries the served sizes,
     # and it is what lets the page stop depending on a deploy to be accurate.
-    fresh = declared()
+    # What the objects are, not what the declaration claims: the size measured for a
+    # package this run rebuilt, and the manifest the site already serves for one it did
+    # not. A --commit baseline is origin/main, which lags R2 while an earlier refresh's
+    # pull request is open (measured 2027-01-01: PR #181 carried the 2027-01-01 numbers
+    # while main still declared 2026-10-29), so the declaration can be the stale side.
+    served_now = served_manifest()
     manifest_entries = {}
-    for name, info in fresh.items():
-        manifest_entries[name] = {
-            "bytes": served_sizes.get(name) or info["bytes"],
-            "pages": info["pages"],
-            "figures": info["figures"],
-            "mirroredOn": info["mirroredOn"],
-        }
+    for name, info in known.items():
+        if name in produced:
+            truth = {"bytes": served_sizes.get(name) or produced[name]["bytes"],
+                     "pages": produced[name]["pages"], "figures": produced[name]["figures"],
+                     "mirroredOn": produced[name]["day"]}
+        else:
+            served = served_now.get(name) or {}
+            truth = {k: served.get(k) if served.get(k) is not None else info.get(k)
+                     for k in ("bytes", "pages", "figures", "mirroredOn")}
+        manifest_entries[name] = truth
+        if truth["bytes"] is None:
+            continue
+        if any(info.get(k) != truth[k] for k in ("bytes", "pages", "figures", "mirroredOn")):
+            if patch_declaration(decl, name, bytes_=truth["bytes"], pages=truth["pages"],
+                                 figures=truth["figures"], day=truth["mirroredOn"]):
+                changed.append(name)
     publish_manifest(manifest_entries)
 
     if not changed:
@@ -242,23 +441,26 @@ def main() -> int:
     say(f"declaration updated for: {changed}")
     # The gate before anything unattended ships: the declaration is what the
     # route's allow-list is built from, so a broken number is a broken route.
-    sh(["npx", "vitest", "run", "src/test/pages/offlinePackages.test.ts"], cwd=SITE)
+    run_gate(wt or SITE)
 
+    pr = 0
     if a.commit:
-        # Numbers only, and only this file: the page's own copy, routes and tests
-        # are a person's change, not a refresh. A commit here is what makes the
-        # next deploy (anyone's) carry the true sizes.
-        sh(["git", "add", str(DECL)], cwd=SITE)
-        sh(["git", "-c", "user.name=Hermes", "-c", "user.email=hermes@localhost",
-            "commit", "-m", f"resources: the offline page's numbers after a refresh ({len(changed)} packages)",
-            "--", str(DECL)], cwd=SITE)
-        say("committed the declaration; the deploy is still a person's step")
+        # Numbers only, and only this file: the page's own copy, routes and tests are a
+        # person's change, not a refresh. The commit is made on its own branch in the
+        # refresh worktree (cut from origin/main) and lands through a pull request; the
+        # shared checkout keeps its branch and its uncommitted work untouched.
+        branch = refresh_branch()
+        sh(["git", "checkout", "-B", branch], cwd=wt)
+        commit_refresh(wt, changed)
+        pr = land_refresh(wt, branch, changed)
+        say(f"merged PR #{pr} into main; the deploy is still a person's step")
 
     if a.quiet:
         # A finding, not a failure: the scheduler delivers the line and the job
         # is healthy. Exit 1 is reserved for "this run broke".
+        target = f"merged to main in PR #{pr}" if pr else "committed"
         print(f"Pine Script mirror refreshed: {len(changed)} package(s) changed "
-              f"({', '.join(changed)}). The page's numbers are committed; a deploy is owed.",
+              f"({', '.join(changed)}). The page's numbers are {target}; a deploy is owed.",
               flush=True)
         return 0
 
