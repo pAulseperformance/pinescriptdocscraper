@@ -26,6 +26,7 @@ import contextlib
 import datetime as dt
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -39,6 +40,11 @@ DECL = SITE / "src/features/pine-script-resources/lib/offline-packages.ts"
 BUCKET = "pinescriptstrategy-attachments"
 PREFIX = "docs-offline"
 WRANGLER = ["npx", "wrangler"]
+# The account credential is not in the cron environment: wrangler's stored OAuth session
+# expires (2027-01-01: expiration_time 2026-12-01T00:24:09Z, refresh answered 400) and a
+# bare `npx wrangler r2 object put` then fails with "Failed to fetch auth token". The
+# fleet's cf_run.sh renders the key from the vault and execs the command.
+CF_RUN = Path(os.environ.get("PINE_DOCS_CF_RUN") or Path.home() / ".hermes" / "scripts" / "cf_run.sh")
 
 sys.path.insert(0, str(HERE))
 import refresh  # noqa: E402 - the scraper and builder live in this repo
@@ -48,6 +54,29 @@ def sh(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subproces
     r = subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True)
     if check and r.returncode != 0:
         print(f"  FAILED: {' '.join(cmd)}\n{r.stdout[-800:]}\n{r.stderr[-800:]}", flush=True)
+        raise SystemExit(1)
+    return r
+
+
+class VaultQuiet(Exception):
+    """cf_run.sh took its vault quiet arm: the vault read failed before wrangler ran."""
+
+
+def cf(cmd: list[str], cwd: Path | None = None, binary: bool = False) -> subprocess.CompletedProcess:
+    """Run a wrangler command through cf_run.sh, which carries the account credential.
+
+    cf_run.sh prints `cf_run: key=<n> ...` on stderr immediately before it execs the
+    command, so that line is the proof the wrapped command really started: the vault's
+    quiet arm (exit 0, nothing on stdout) never reaches the exec and says so on stderr.
+    """
+    r = subprocess.run(["bash", str(CF_RUN), *cmd], cwd=str(cwd) if cwd else None,
+                       capture_output=True, text=not binary)
+    err = (r.stderr or b"").decode("utf-8", "replace") if binary else (r.stderr or "")
+    if r.returncode == 0 and "cf_run: key=" not in err:
+        raise VaultQuiet(err.strip()[-300:])
+    if r.returncode != 0:
+        out = "" if binary else (r.stdout or "")
+        print(f"  FAILED: {' '.join(cmd)}\n{out[-800:]}\n{err[-800:]}", flush=True)
         raise SystemExit(1)
     return r
 
@@ -88,7 +117,7 @@ def patch_declaration(file: str, *, bytes_: int, pages: int, figures: int, day: 
 
 def upload(path: Path) -> None:
     ctype = "application/zip" if path.suffix == ".zip" else "application/pdf"
-    sh([*WRANGLER, "r2", "object", "put", f"{BUCKET}/{PREFIX}/{path.name}",
+    cf([*WRANGLER, "r2", "object", "put", f"{BUCKET}/{PREFIX}/{path.name}",
         "--file", str(path), "--content-type", ctype, "--remote"], cwd=SITE)
 
 
@@ -105,7 +134,8 @@ def publish_manifest(entries: dict[str, dict]) -> None:
     """
     import json
     payload = {
-        "generatedOn": dt.date.today().isoformat(),
+        # The owner's calendar, the same day convention as mirroredOn below.
+        "generatedOn": dt.datetime.now(dt.timezone(dt.timedelta(hours=7))).date().isoformat(),
         "packages": [
             {"file": name, **{k: v for k, v in info.items() if v is not None}}
             for name, info in sorted(entries.items())
@@ -114,19 +144,41 @@ def publish_manifest(entries: dict[str, dict]) -> None:
     path = DIST / "manifest.json"
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(f"manifest: {len(payload['packages'])} packages -> {path.name}", flush=True)
-    sh([*WRANGLER, "r2", "object", "put", f"{BUCKET}/{PREFIX}/manifest.json",
+    cf([*WRANGLER, "r2", "object", "put", f"{BUCKET}/{PREFIX}/manifest.json",
         "--file", str(path), "--content-type", "application/json", "--remote"], cwd=SITE)
 
 
 def served_size(name: str) -> int:
     """Read the object back and count the bytes. A put that 'succeeded' is not a
     measurement; this is."""
-    r = subprocess.run(
-        [*WRANGLER, "r2", "object", "get", f"{BUCKET}/{PREFIX}/{name}", "--remote", "--pipe"],
-        cwd=str(SITE), capture_output=True)
-    if r.returncode != 0:
-        raise SystemExit(f"readback failed for {name}: {r.stderr[-300:]!r}")
+    r = cf([*WRANGLER, "r2", "object", "get", f"{BUCKET}/{PREFIX}/{name}", "--remote", "--pipe"],
+           cwd=SITE, binary=True)
     return len(r.stdout)
+
+
+PUBLISHED = DIST / "published.json"
+
+
+def published_hashes() -> dict[str, str]:
+    """Content hashes of the mirror that is actually in R2 (the last complete publish).
+
+    WHY. The build skip used to compare the freshly scraped manifest with the manifest the
+    previous run left on disk. A run that scraped and rebuilt and then died at its upload
+    left the NEW hash on disk, so the next run read "unchanged", rebuilt nothing, uploaded
+    nothing and reported "nothing drifted": the failed arm had advanced the state the
+    successful arm reports. Measured 2027-01-01: the failed tick had rebuilt the v6 and v5
+    packages and only the upload failed.
+    """
+    try:
+        return dict(json.loads(PUBLISHED.read_text(encoding="utf-8")).get("versions", {}))
+    except (OSError, ValueError):
+        return {}
+
+
+def record_published(hashes: dict[str, str]) -> None:
+    """Snapshot what R2 now holds. Called only after every upload and readback landed."""
+    DIST.mkdir(parents=True, exist_ok=True)
+    PUBLISHED.write_text(json.dumps({"versions": hashes}, indent=2, sort_keys=True), encoding="utf-8")
 
 
 def main() -> int:
@@ -160,10 +212,9 @@ def main() -> int:
     known = declared()
     say(f"declared packages: {len(known)}")
 
-    before: dict[str, str | None] = {}
-    for v in versions:
-        mp = KB / v / "manifest.json"
-        before[v] = json.loads(mp.read_text())["content_hash"] if mp.exists() else None
+    # Published state, not the manifest on disk: a run that died at its upload must not make
+    # the next run believe the new mirror is already out.
+    before: dict[str, str] = published_hashes()
 
     produced: dict[str, dict] = {}
     for v in versions:
@@ -181,20 +232,22 @@ def main() -> int:
         manifest = json.loads(mpath.read_text())
         if (not a.force_build and before.get(v) == manifest.get("content_hash")
                 and all((KB / v / "pages").rglob("*.html"))):
-            say(f"  {v}: unchanged since the last mirror ({manifest['content_hash']}), "
+            say(f"  {v}: unchanged since the published mirror ({manifest['content_hash']}), "
                 f"nothing rebuilt")
             continue
         say(f"--- building {v} ({manifest['pages_ok']} pages) ---")
         with sink:
-            refresh.build_offline(v, manifest)
-            refresh.build_pdf(v, manifest)
+            built = [p for p in (refresh.build_offline(v, manifest),
+                                 refresh.build_pdf(v, manifest)) if p is not None]
+        if not built:
+            continue
         figures = refresh.count_figures(v, manifest)
-        for name in (f"pine-script-docs-{v}-offline.zip", f"pine-script-docs-{v}-manual.pdf"):
-            path = DIST / name
-            if path.exists():
-                        produced[name] = {"pages": manifest["pages_ok"], "figures": figures,
-                                  "bytes": path.stat().st_size,
-                                  "day": refresh.fetched_day(manifest)}
+        # Only what this run rebuilt counts: an old file that happens to sit in dist/ was
+        # not refreshed, so its served date and size must not be rewritten as if it were.
+        for path in built:
+            produced[path.name] = {"pages": manifest["pages_ok"], "figures": figures,
+                                   "bytes": path.stat().st_size,
+                                   "day": refresh.fetched_day(manifest)}
 
     undeclared = [n for n in produced if n not in known]
     if undeclared:
@@ -232,11 +285,16 @@ def main() -> int:
         }
     publish_manifest(manifest_entries)
 
+    # What the served objects now are: read from the manifests this run scraped.
+    published = {v: json.loads((KB / v / "manifest.json").read_text())["content_hash"]
+                 for v in versions if (KB / v / "manifest.json").exists()}
+
     if not changed:
         # Either the source had not moved (nothing was rebuilt, so the served
         # bytes and the printed numbers are the same ones), or a rebuild landed on
         # the same sizes. Both are silence.
         say("nothing drifted: the page's numbers still match the bytes")
+        record_published(published)
         return 0
 
     say(f"declaration updated for: {changed}")
@@ -253,6 +311,8 @@ def main() -> int:
             "commit", "-m", f"resources: the offline page's numbers after a refresh ({len(changed)} packages)",
             "--", str(DECL)], cwd=SITE)
         say("committed the declaration; the deploy is still a person's step")
+
+    record_published(published)
 
     if a.quiet:
         # A finding, not a failure: the scheduler delivers the line and the job
@@ -273,7 +333,7 @@ def main() -> int:
     nobuild.write_text((src[:i].rstrip().rstrip(",") + "\n}\n") if i > 0 else src, encoding="utf-8")
     try:
         for env in ("staging", "production"):
-            sh([*WRANGLER, "deploy", "--env", env, "--config", "wrangler.nobuild.jsonc"], cwd=SITE)
+            cf([*WRANGLER, "deploy", "--env", env, "--config", "wrangler.nobuild.jsonc"], cwd=SITE)
     finally:
         nobuild.unlink(missing_ok=True)
     print("shipped to staging and production", flush=True)
@@ -281,4 +341,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except VaultQuiet as exc:
+        # An upload that never ran is not a quiet pass. The next tick is a month away, so this
+        # is a red run carrying its own reason rather than a green one that did nothing.
+        print("CLOUDFLARE CREDENTIAL UNAVAILABLE: cf_run.sh took the vault's quiet arm and no "
+              "wrangler command ran, so nothing was uploaded. Rerun this job in a few minutes. "
+              f"({exc})", flush=True)
+        sys.exit(1)

@@ -35,11 +35,14 @@ all of them at full size.
 The two packages are uploads, not repo contents. They are served by
 pinescriptstrategy.com from R2 (`docs-offline/` prefix in the
 `pinescriptstrategy-attachments` bucket) because a Workers static asset is capped
-at 25 MiB per file and the zip is 37 MiB. Upload after a rebuild:
+at 25 MiB per file and the zip is 37 MiB. Upload after a rebuild, through the
+fleet's `cf_run.sh`, which renders the Cloudflare credential from the vault
+(wrangler's own stored login expires, and a cron tick has no token):
 
 ```sh
 cd ~/hermes-projects/pinescriptstrategy/app
-npx wrangler r2 object put "pinescriptstrategy-attachments/docs-offline/<file>" \
+bash ~/.hermes/scripts/cf_run.sh npx wrangler r2 object put \
+  "pinescriptstrategy-attachments/docs-offline/<file>" \
   --file ~/Projects/pinescript-docs-scraper/dist/<file> --remote \
   --content-type <application/zip|application/pdf>
 ```
